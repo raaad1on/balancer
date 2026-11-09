@@ -14,10 +14,12 @@ import math
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 try:
     locale.setlocale(locale.LC_ALL, "")
@@ -28,6 +30,9 @@ from dataclasses import dataclass, field
 CONTAINER = os.environ.get("BALANCER_CONTAINER", "remnanode")
 DEFAULT_INTERVAL = float(os.environ.get("BALANCER_INTERVAL", "2"))
 SUDO = [] if os.geteuid() == 0 else ["sudo"]
+TCP_TIMEOUT = float(os.environ.get("BALANCER_TCP_TIMEOUT", "4"))
+TCP_CACHE_TTL = 30.0
+TCP_CACHE = {}
 
 _DUR = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(ns|us|µs|μs|ms|s|m|h)\s*$")
 _UNIT_NS = {
@@ -148,6 +153,7 @@ class Row:
     obs: Obs | None
     cost: float
     score: int
+    tcp_note: str = ""
 
 
 @dataclass
@@ -260,10 +266,15 @@ def build(config, metrics):
         )
 
     outbound_tags = []
+    endpoints = {}
     for outbound in config.get("outbounds") or []:
         tag = outbound.get("tag")
-        if tag:
-            outbound_tags.append(tag)
+        if not tag:
+            continue
+        outbound_tags.append(tag)
+        endpoint = outbound_endpoint(outbound)
+        if endpoint:
+            endpoints[tag] = endpoint
 
     probe = ""
     burst = config.get("burstObservatory") or config.get("observatory") or {}
@@ -335,14 +346,100 @@ def build(config, metrics):
         pool.rows = qualified + rejected
         pool.selected = [row.tag for row in chosen]
         pools.append(pool)
+    annotate_tcp(pools, endpoints)
     return pools, probe, len(observations)
+
+
+def outbound_endpoint(outbound):
+    settings = outbound.get("settings") or {}
+    address = settings.get("address")
+    port = settings.get("port")
+    if address and port:
+        return str(address), int(port)
+    for key in ("vnext", "servers", "peers"):
+        entries = settings.get(key) or []
+        if not entries or not isinstance(entries[0], dict):
+            continue
+        address = entries[0].get("address")
+        port = entries[0].get("port")
+        if address and port:
+            return str(address), int(port)
+    return None
+
+
+def has_successful_probe(obs):
+    if obs is None:
+        return False
+    if obs.samples > obs.fail:
+        return True
+    return bool(obs.alive and obs.delay_ms > 0)
+
+
+def needs_tcp(obs):
+    """Probe the port only when metrics have no successful sample and RTT is empty."""
+    if has_successful_probe(obs):
+        return False
+    return obs is None or obs.delay_ms <= 0
+
+
+def tcp_probe(address, port):
+    try:
+        sock = socket.create_connection((address, port), timeout=TCP_TIMEOUT)
+        sock.close()
+        return ""
+    except (TimeoutError, socket.timeout):
+        return "tcp timeout"
+    except OSError as exc:
+        if getattr(exc, "errno", None) in (60, 110):
+            return "tcp timeout"
+        return ""
+
+
+def annotate_tcp(pools, endpoints):
+    wanted = {}
+    for pool in pools:
+        for row in pool.rows:
+            row.tcp_note = ""
+            if not needs_tcp(row.obs):
+                continue
+            endpoint = endpoints.get(row.tag)
+            if not endpoint:
+                continue
+            wanted.setdefault(endpoint, []).append(row)
+    if not wanted:
+        return
+    now = time.monotonic()
+    results = {}
+    missing = []
+    for endpoint in wanted:
+        cached = TCP_CACHE.get(endpoint)
+        if cached and now - cached[0] < TCP_CACHE_TTL:
+            results[endpoint] = cached[1]
+        else:
+            missing.append(endpoint)
+    if missing:
+        workers = min(16, len(missing))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(tcp_probe, *endpoint): endpoint for endpoint in missing}
+            for future in as_completed(futures):
+                endpoint = futures[future]
+                try:
+                    status = future.result()
+                except Exception:
+                    status = ""
+                TCP_CACHE[endpoint] = (now, status)
+                results[endpoint] = status
+    for endpoint, rows in wanted.items():
+        note = results.get(endpoint, "")
+        for row in rows:
+            row.tcp_note = note
 
 
 ATTR = {}
 
 ANSI = {
     "row_in": "\033[1;32m",
-    "row_idle": "\033[37m",
+    "row_idle": "\033[38;5;242m",
     "row_bad": "\033[38;5;130m",
     "band20": "\033[1;34m",
     "band40": "\033[1;32m",
@@ -363,7 +460,7 @@ EXT_COLOR = {
     "orange": 208,
     "red": 196,
     "brown": 130,
-    "white": 255,
+    "white": 242,
 }
 BASIC_COLOR = {
     "blue": curses.COLOR_BLUE,
@@ -427,19 +524,24 @@ def fmt_ms(ns):
     return f"{value:7.2f}"
 
 
-def fmt_rtt(obs):
+def fmt_rtt(row):
+    if row.tcp_note:
+        return f"{row.tcp_note:>11}"
+    obs = row.obs
     if obs is None:
-        return "      -"
-    return f"{obs.delay_ms:7d}"
+        return f"{'-':>11}"
+    if obs.delay_ms <= 0:
+        return f"{0:11d}"
+    return f"{obs.delay_ms:11d}"
 
 
-FIELD_W = {"rtt": 7, "stdev": 7, "avg": 7, "min": 7, "max": 7, "n": 3, "cost": 5}
+FIELD_W = {"rtt": 11, "stdev": 7, "avg": 7, "min": 7, "max": 7, "n": 3, "cost": 5}
 
 
 def visible_fields(width):
     # Keep RTT and STDEV. Add the rest only while the row still fits.
     fields = ["rtt", "stdev"]
-    used = 1 + 12 + 1 + 4 + 1 + 7 + 1 + 7
+    used = 1 + 12 + 1 + 4 + 1 + FIELD_W["rtt"] + 1 + FIELD_W["stdev"]
     for name in ("avg", "min", "max", "n", "cost"):
         if used + 1 + FIELD_W[name] <= width - 1:
             fields.append(name)
@@ -502,14 +604,14 @@ def tag_width(width, meta):
 def row_segments(row, pool, width):
     mark, base = pool_mark(row.status)
     fields = visible_fields(width)
-    rtt = fmt_rtt(row.obs) if "rtt" in fields else ""
+    rtt = fmt_rtt(row) if "rtt" in fields else ""
     rest = " ".join(metric_parts(row, fields))
     meta = " ".join(part for part in (rtt, rest) if part)
     width_for_tag = tag_width(width, meta)
     tag = row.tag if len(row.tag) <= width_for_tag else row.tag[: width_for_tag - 1] + "…"
     segments = [(base, f" {tag:<{width_for_tag}} {mark:^4}")]
     if rtt:
-        if row.status in ("DEAD", "NODATA", "FAIL"):
+        if row.tcp_note or row.status in ("DEAD", "NODATA", "FAIL"):
             band = "row_bad"
         elif row.obs is None:
             band = base
@@ -524,7 +626,7 @@ def row_segments(row, pool, width):
 def header_text(width):
     fields = visible_fields(width)
     labels = {
-        "rtt": f"{'RTT':>7}",
+        "rtt": f"{'RTT':>11}",
         "stdev": f"{'STDEV':>7}",
         "avg": f"{'AVG':>7}",
         "min": f"{'MIN':>7}",
