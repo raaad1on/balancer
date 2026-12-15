@@ -33,6 +33,9 @@ SUDO = [] if os.geteuid() == 0 else ["sudo"]
 TCP_TIMEOUT = float(os.environ.get("BALANCER_TCP_TIMEOUT", "4"))
 TCP_CACHE_TTL = 30.0
 TCP_CACHE = {}
+CONFIG_TTL = float(os.environ.get("BALANCER_CONFIG_TTL", "300"))
+CONFIG_TIMEOUT = float(os.environ.get("BALANCER_CONFIG_TIMEOUT", "30"))
+METRICS_TIMEOUT = 5.0
 
 _DUR = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(ns|us|µs|μs|ms|s|m|h)\s*$")
 _UNIT_NS = {
@@ -66,15 +69,6 @@ def duration_ms_trunc(value):
     return duration_ns(value) // 1_000_000
 
 
-def parse_json_blob(raw):
-    text = raw.decode("utf-8", "replace")
-    start = text.find("{")
-    if start < 0:
-        raise ValueError("json object not found")
-    obj, _ = json.JSONDecoder().raw_decode(text[start:])
-    return obj
-
-
 def run(cmd, timeout=8):
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
@@ -86,21 +80,599 @@ def run(cmd, timeout=8):
     return out, err, proc.returncode
 
 
-def fetch():
-    pid_out, pid_err, rc = run(
+class JsonReader:
+    """Pull parser. Skipped values are scanned and discarded, not stored."""
+
+    def __init__(self, fp, label):
+        self.fp = fp
+        self.label = label
+        self.buf = bytearray()
+        self.pos = 0
+
+    def fail(self):
+        raise ValueError(f"{self.label}: invalid json")
+
+    def _fill(self):
+        chunk = self.fp.read(65536)
+        if not chunk:
+            return False
+        if self.pos > 65536:
+            del self.buf[: self.pos]
+            self.pos = 0
+        self.buf.extend(chunk)
+        return True
+
+    def next_byte(self):
+        if self.pos >= len(self.buf) and not self._fill():
+            self.fail()
+        byte = self.buf[self.pos]
+        self.pos += 1
+        return byte
+
+    def skip_ws(self):
+        while True:
+            if self.pos >= len(self.buf) and not self._fill():
+                return
+            if self.buf[self.pos] not in b" \t\r\n":
+                return
+            self.pos += 1
+
+    def peek(self):
+        self.skip_ws()
+        if self.pos >= len(self.buf) and not self._fill():
+            self.fail()
+        return self.buf[self.pos]
+
+    def expect(self, byte):
+        if self.peek() != byte:
+            self.fail()
+        self.pos += 1
+
+    def consume(self, literal):
+        for byte in literal:
+            if self.next_byte() != byte:
+                self.fail()
+
+    def skip_string(self):
+        self.expect(ord('"'))
+        while True:
+            byte = self.next_byte()
+            if byte == ord('"'):
+                return
+            if byte == ord("\\"):
+                escaped = self.next_byte()
+                if escaped == ord("u"):
+                    for _ in range(4):
+                        self.next_byte()
+
+    def read_string(self):
+        self.expect(ord('"'))
+        chars = []
+        while True:
+            byte = self.next_byte()
+            if byte == ord('"'):
+                return "".join(chars)
+            if byte == ord("\\"):
+                escaped = self.next_byte()
+                if escaped == ord("u"):
+                    digits = bytes(self.next_byte() for _ in range(4))
+                    try:
+                        chars.append(chr(int(digits, 16)))
+                    except ValueError:
+                        self.fail()
+                else:
+                    chars.append(
+                        {
+                            ord('"'): '"',
+                            ord("\\"): "\\",
+                            ord("/"): "/",
+                            ord("b"): "\b",
+                            ord("f"): "\f",
+                            ord("n"): "\n",
+                            ord("r"): "\r",
+                            ord("t"): "\t",
+                        }.get(escaped, chr(escaped))
+                    )
+                continue
+            if byte < 128:
+                chars.append(chr(byte))
+                continue
+            extra = 1 if byte < 0xE0 else 2 if byte < 0xF0 else 3
+            raw = bytes([byte] + [self.next_byte() for _ in range(extra)])
+            try:
+                chars.append(raw.decode("utf-8"))
+            except UnicodeDecodeError:
+                self.fail()
+
+    def read_number(self):
+        self.peek()
+        start = self.pos
+        while True:
+            if self.pos >= len(self.buf) and not self._fill():
+                break
+            if self.buf[self.pos] not in b"0123456789+-eE.":
+                break
+            self.pos += 1
+        token = self.buf[start : self.pos]
+        if not token:
+            self.fail()
+        try:
+            if any(mark in token for mark in (ord("."), ord("e"), ord("E"))):
+                return float(token)
+            return int(token)
+        except ValueError:
+            self.fail()
+
+    def skip_number(self):
+        self.read_number()
+
+    def skip_value(self):
+        kind = self.peek()
+        if kind == ord('"'):
+            self.skip_string()
+        elif kind == ord("{"):
+            self._walk_object(None)
+        elif kind == ord("["):
+            self._walk_array(None)
+        elif kind == ord("t"):
+            self.consume(b"true")
+        elif kind == ord("f"):
+            self.consume(b"false")
+        elif kind == ord("n"):
+            self.consume(b"null")
+        else:
+            self.skip_number()
+
+    def _walk_object(self, on_key):
+        self.expect(ord("{"))
+        self.skip_ws()
+        if self.peek() == ord("}"):
+            self.pos += 1
+            return
+        while True:
+            key = self.read_string()
+            self.expect(ord(":"))
+            if on_key is None:
+                self.skip_value()
+            else:
+                on_key(key)
+            self.skip_ws()
+            if self.peek() == ord("}"):
+                self.pos += 1
+                return
+            if self.peek() != ord(","):
+                self.fail()
+            self.pos += 1
+
+    def _walk_array(self, on_item):
+        self.expect(ord("["))
+        self.skip_ws()
+        if self.peek() == ord("]"):
+            self.pos += 1
+            return
+        while True:
+            if on_item is None:
+                self.skip_value()
+            else:
+                on_item()
+            self.skip_ws()
+            if self.peek() == ord("]"):
+                self.pos += 1
+                return
+            if self.peek() != ord(","):
+                self.fail()
+            self.pos += 1
+
+    def read_value(self):
+        kind = self.peek()
+        if kind == ord('"'):
+            return self.read_string()
+        if kind == ord("{"):
+            obj = {}
+
+            def on_key(key, obj=obj):
+                obj[key] = self.read_value()
+
+            self._walk_object(on_key)
+            return obj
+        if kind == ord("["):
+            items = []
+
+            def on_item(items=items):
+                items.append(self.read_value())
+
+            self._walk_array(on_item)
+            return items
+        if kind == ord("t"):
+            self.consume(b"true")
+            return True
+        if kind == ord("f"):
+            self.consume(b"false")
+            return False
+        if kind == ord("n"):
+            self.consume(b"null")
+            return None
+        return self.read_number()
+
+
+@dataclass
+class BalancerSpec:
+    name: str
+    selectors: list
+    strategy: str
+    max_rtt: str
+    expected: int
+    baselines: list
+    tolerance: float
+    costs: list
+
+
+def _string_list(reader):
+    items = []
+
+    def on_item():
+        if reader.peek() == ord('"'):
+            items.append(reader.read_string())
+        else:
+            reader.skip_value()
+
+    reader._walk_array(on_item)
+    return items
+
+
+def _read_costs(reader):
+    costs = []
+
+    def on_item():
+        if reader.peek() != ord("{"):
+            reader.skip_value()
+            return
+        rule = {"regexp": False, "match": "", "value": 0.0}
+
+        def on_key(key):
+            if key == "regexp":
+                kind = reader.peek()
+                if kind == ord("t"):
+                    reader.consume(b"true")
+                    rule["regexp"] = True
+                elif kind == ord("f"):
+                    reader.consume(b"false")
+                    rule["regexp"] = False
+                else:
+                    reader.skip_value()
+            elif key == "match":
+                if reader.peek() == ord('"'):
+                    rule["match"] = reader.read_string()
+                else:
+                    reader.skip_value()
+            elif key == "value":
+                if reader.peek() not in (ord("{"), ord("["), ord('"'), ord("t"), ord("f"), ord("n")):
+                    rule["value"] = float(reader.read_number())
+                else:
+                    reader.skip_value()
+            else:
+                reader.skip_value()
+
+        reader._walk_object(on_key)
+        costs.append((bool(rule["regexp"]), str(rule["match"]), float(rule["value"] or 0)))
+
+    reader._walk_array(on_item)
+    return costs
+
+
+def _read_strategy(reader):
+    found = {
+        "type": "leastLoad",
+        "maxRTT": "0s",
+        "expected": 0,
+        "baselines": [],
+        "tolerance": 0.0,
+        "costs": [],
+    }
+
+    def on_settings_key(key):
+        if key == "maxRTT" and reader.peek() == ord('"'):
+            found["maxRTT"] = reader.read_string()
+        elif key == "expected" and reader.peek() not in b"{[\"tfn":
+            found["expected"] = int(reader.read_number())
+        elif key == "baselines" and reader.peek() == ord("["):
+            found["baselines"] = _string_list(reader)
+        elif key == "tolerance" and reader.peek() not in b"{[\"tfn":
+            found["tolerance"] = float(reader.read_number())
+        elif key == "costs" and reader.peek() == ord("["):
+            found["costs"] = _read_costs(reader)
+        else:
+            reader.skip_value()
+
+    def on_key(key):
+        if key == "type" and reader.peek() == ord('"'):
+            found["type"] = reader.read_string()
+        elif key == "settings" and reader.peek() == ord("{"):
+            reader._walk_object(on_settings_key)
+        else:
+            reader.skip_value()
+
+    reader._walk_object(on_key)
+    return found
+
+
+def _read_balancer(reader):
+    found = {
+        "tag": "?",
+        "selector": [],
+        "strategy": "leastLoad",
+        "maxRTT": "0s",
+        "expected": 0,
+        "baselines": [],
+        "tolerance": 0.0,
+        "costs": [],
+    }
+
+    def on_key(key):
+        if key == "tag" and reader.peek() == ord('"'):
+            found["tag"] = reader.read_string()
+        elif key == "selector" and reader.peek() == ord("["):
+            found["selector"] = _string_list(reader)
+        elif key == "strategy" and reader.peek() == ord("{"):
+            strategy = _read_strategy(reader)
+            found["strategy"] = strategy["type"]
+            found["maxRTT"] = strategy["maxRTT"]
+            found["expected"] = strategy["expected"]
+            found["baselines"] = strategy["baselines"]
+            found["tolerance"] = strategy["tolerance"]
+            found["costs"] = strategy["costs"]
+        else:
+            reader.skip_value()
+
+    reader._walk_object(on_key)
+    return BalancerSpec(
+        name=str(found["tag"] or "?"),
+        selectors=[str(item) for item in found["selector"]],
+        strategy=str(found["strategy"] or "leastLoad"),
+        max_rtt=str(found["maxRTT"] or "0s"),
+        expected=int(found["expected"] or 0),
+        baselines=[str(item) for item in found["baselines"]],
+        tolerance=float(found["tolerance"] or 0),
+        costs=list(found["costs"]),
+    )
+
+
+def _first_endpoint(reader):
+    found = {}
+    taken = False
+
+    def on_item():
+        nonlocal taken
+        if taken or reader.peek() != ord("{"):
+            reader.skip_value()
+            return
+        taken = True
+
+        def on_key(key):
+            if key == "address" and reader.peek() == ord('"'):
+                found["address"] = reader.read_string()
+            elif key == "port" and reader.peek() not in b"{[\"tfn":
+                found["port"] = reader.read_number()
+            else:
+                reader.skip_value()
+
+        reader._walk_object(on_key)
+
+    reader._walk_array(on_item)
+    address = found.get("address")
+    port = found.get("port")
+    if address and port:
+        return str(address), int(port)
+    return None
+
+
+def _read_settings_endpoint(reader):
+    direct = {}
+    nested = None
+
+    def on_key(key):
+        nonlocal nested
+        if key == "address" and reader.peek() == ord('"'):
+            direct["address"] = reader.read_string()
+        elif key == "port" and reader.peek() not in b"{[\"tfn":
+            direct["port"] = reader.read_number()
+        elif key in ("vnext", "servers", "peers") and reader.peek() == ord("[") and nested is None:
+            nested = _first_endpoint(reader)
+        else:
+            reader.skip_value()
+
+    reader._walk_object(on_key)
+    if direct.get("address") and direct.get("port"):
+        return str(direct["address"]), int(direct["port"])
+    return nested
+
+
+def _read_outbound(reader):
+    tag = ""
+    endpoint = None
+
+    def on_key(key):
+        nonlocal tag, endpoint
+        if key == "tag" and reader.peek() == ord('"'):
+            tag = reader.read_string()
+        elif key == "settings" and reader.peek() == ord("{"):
+            endpoint = _read_settings_endpoint(reader)
+        else:
+            reader.skip_value()
+
+    reader._walk_object(on_key)
+    return tag, endpoint
+
+
+def _read_interval(reader):
+    interval = ""
+
+    def on_ping(key):
+        nonlocal interval
+        if key == "interval" and reader.peek() == ord('"'):
+            interval = reader.read_string()
+        else:
+            reader.skip_value()
+
+    def on_key(key):
+        if key == "pingConfig" and reader.peek() == ord("{"):
+            reader._walk_object(on_ping)
+        else:
+            reader.skip_value()
+
+    reader._walk_object(on_key)
+    return interval
+
+
+def parse_config_stream(fp):
+    reader = JsonReader(fp, "config")
+    specs = []
+    tags = []
+    seen = set()
+    endpoints = {}
+    burst_probe = ""
+    plain_probe = ""
+
+    def on_balancers():
+        def on_item():
+            if reader.peek() == ord("{"):
+                specs.append(_read_balancer(reader))
+            else:
+                reader.skip_value()
+
+        reader._walk_array(on_item)
+
+    def on_routing(key):
+        if key == "balancers" and reader.peek() == ord("["):
+            on_balancers()
+        else:
+            reader.skip_value()
+
+    def on_outbounds():
+        def on_item():
+            if reader.peek() != ord("{"):
+                reader.skip_value()
+                return
+            tag, endpoint = _read_outbound(reader)
+            if not tag:
+                return
+            if tag not in seen:
+                seen.add(tag)
+                tags.append(tag)
+            if endpoint:
+                endpoints[tag] = endpoint
+
+        reader._walk_array(on_item)
+
+    def on_root(key):
+        nonlocal burst_probe, plain_probe
+        if key == "routing" and reader.peek() == ord("{"):
+            reader._walk_object(on_routing)
+        elif key == "burstObservatory" and reader.peek() == ord("{"):
+            burst_probe = _read_interval(reader)
+        elif key == "observatory" and reader.peek() == ord("{"):
+            plain_probe = _read_interval(reader)
+        elif key == "outbounds" and reader.peek() == ord("["):
+            on_outbounds()
+        else:
+            reader.skip_value()
+
+    reader._walk_object(on_root)
+    return specs, tags, endpoints, burst_probe or plain_probe
+
+
+def parse_metrics_stream(fp):
+    reader = JsonReader(fp, "metrics")
+    found = {}
+
+    def on_root(key):
+        if key == "observatory" and reader.peek() == ord("{"):
+            found["observatory"] = reader.read_value()
+        else:
+            reader.skip_value()
+
+    reader._walk_object(on_root)
+    observatory = found.get("observatory")
+    if not isinstance(observatory, dict):
+        raise ValueError("metrics: observatory missing")
+    return observatory
+
+
+def _stderr_text(proc, limit=240):
+    if not proc.stderr:
+        return ""
+    kept = b""
+    try:
+        while True:
+            chunk = proc.stderr.read(65536)
+            if not chunk:
+                break
+            if len(kept) < limit:
+                kept += chunk
+    except Exception:
+        return ""
+    text = kept[:limit].decode("utf-8", "replace").strip()
+    return " ".join(text.split())
+
+
+def container_pid():
+    out, err, rc = run(
         SUDO + ["docker", "inspect", "--format", "{{.State.Pid}}", CONTAINER],
         timeout=5,
     )
-    if rc != 0 or not pid_out.strip():
-        detail = (pid_err or pid_out).decode("utf-8", "replace").strip()
+    if rc != 0 or not out.strip():
+        detail = (err or out).decode("utf-8", "replace").strip()
         raise RuntimeError(detail or f"container {CONTAINER} is not running")
-    pid = pid_out.decode().strip()
-    cfg_proc = subprocess.Popen(
-        SUDO + ["docker", "exec", CONTAINER, "cli", "--dump-config"],
+    return out.decode().strip()
+
+
+def _drain_stderr(proc, box):
+    box.append(_stderr_text(proc))
+
+
+def fetch_config():
+    proc = subprocess.Popen(
+        SUDO + ["docker", "exec", CONTAINER, "cli", "--dump-config-raw"],
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
-    met_proc = subprocess.Popen(
+    err_box = []
+    err_thread = threading.Thread(target=_drain_stderr, args=(proc, err_box), daemon=True)
+    err_thread.start()
+    killed = threading.Event()
+
+    def kill():
+        killed.set()
+        proc.kill()
+
+    timer = threading.Timer(CONFIG_TIMEOUT, kill)
+    timer.start()
+    try:
+        try:
+            projection = parse_config_stream(proc.stdout)
+        except Exception as exc:
+            if killed.is_set():
+                raise TimeoutError("config --dump-config-raw timed out") from exc
+            raise
+    finally:
+        timer.cancel()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        proc.wait()
+        err_thread.join(timeout=1)
+    detail = err_box[0] if err_box else ""
+    if killed.is_set():
+        raise TimeoutError("config --dump-config-raw timed out")
+    if proc.returncode != 0:
+        raise RuntimeError(detail or "cli --dump-config-raw failed")
+    return projection
+
+
+def fetch_metrics():
+    pid = container_pid()
+    proc = subprocess.Popen(
         SUDO
         + [
             "nsenter",
@@ -110,27 +682,38 @@ def fetch():
             "curl",
             "-sS",
             "--max-time",
-            "5",
+            str(int(METRICS_TIMEOUT)),
             "http://127.0.0.1:11111/debug/vars",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    err_box = []
+    err_thread = threading.Thread(target=_drain_stderr, args=(proc, err_box), daemon=True)
+    err_thread.start()
+    parse_error = None
+    observatory = None
     try:
-        cfg_out, _ = cfg_proc.communicate(timeout=8)
-        met_out, met_err = met_proc.communicate(timeout=8)
-    except subprocess.TimeoutExpired:
-        cfg_proc.kill()
-        met_proc.kill()
-        cfg_proc.communicate()
-        met_proc.communicate()
-        raise TimeoutError("config or /debug/vars timed out")
-    if cfg_proc.returncode != 0:
-        raise RuntimeError("cli --dump-config failed")
-    if met_proc.returncode != 0:
-        detail = met_err.decode("utf-8", "replace").strip()
-        raise RuntimeError(detail or "/debug/vars request failed")
-    return parse_json_blob(cfg_out), parse_json_blob(met_out)
+        observatory = parse_metrics_stream(proc.stdout)
+    except Exception as exc:
+        parse_error = exc
+        proc.kill()
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        proc.wait()
+        err_thread.join(timeout=1)
+    detail = err_box[0] if err_box else ""
+    if proc.returncode != 0:
+        message = detail or "metrics /debug/vars failed"
+        if "timed out" in message.lower():
+            raise TimeoutError("metrics /debug/vars timed out")
+        raise RuntimeError(message)
+    if parse_error is not None:
+        raise RuntimeError("metrics /debug/vars: invalid json")
+    return observatory
 
 
 @dataclass
@@ -245,10 +828,9 @@ def select_least_load(qualified, expected, baseline_ns):
     return qualified[:count]
 
 
-def build(config, metrics):
-    observatory = metrics.get("observatory") or {}
+def build(specs, tags, endpoints, observatory):
     observations = {}
-    for key, value in observatory.items():
+    for key, value in (observatory or {}).items():
         if not isinstance(value, dict):
             continue
         ping = value.get("health_ping") or {}
@@ -265,59 +847,31 @@ def build(config, metrics):
             has_ping=bool(ping),
         )
 
-    outbound_tags = []
-    endpoints = {}
-    for outbound in config.get("outbounds") or []:
-        tag = outbound.get("tag")
-        if not tag:
-            continue
-        outbound_tags.append(tag)
-        endpoint = outbound_endpoint(outbound)
-        if endpoint:
-            endpoints[tag] = endpoint
-
-    probe = ""
-    burst = config.get("burstObservatory") or config.get("observatory") or {}
-    ping_cfg = burst.get("pingConfig") or {}
-    if ping_cfg.get("interval"):
-        probe = str(ping_cfg["interval"])
-
+    outbound_tags = tags
     pools = []
-    for balancer in (config.get("routing") or {}).get("balancers") or []:
-        settings = (balancer.get("strategy") or {}).get("settings") or {}
-        selectors = [str(item) for item in (balancer.get("selector") or [])]
-        costs = []
-        for rule in settings.get("costs") or []:
-            costs.append(
-                (
-                    bool(rule.get("regexp")),
-                    str(rule.get("match") or ""),
-                    float(rule.get("value") or 0),
-                )
-            )
-        baselines = [str(item) for item in (settings.get("baselines") or [])]
+    for spec in specs:
         pool = Pool(
-            name=str(balancer.get("tag") or "?"),
-            selectors=selectors,
-            strategy=str((balancer.get("strategy") or {}).get("type") or "leastLoad"),
-            max_rtt=str(settings.get("maxRTT") or "0s"),
-            max_rtt_ms=duration_ms_trunc(settings.get("maxRTT")),
-            expected=int(settings.get("expected") or 0),
-            baselines=baselines,
-            baseline_ns=[duration_ns(item) for item in baselines],
-            tolerance=float(settings.get("tolerance") or 0),
-            costs=costs,
+            name=spec.name,
+            selectors=spec.selectors,
+            strategy=spec.strategy,
+            max_rtt=spec.max_rtt,
+            max_rtt_ms=duration_ms_trunc(spec.max_rtt),
+            expected=spec.expected,
+            baselines=spec.baselines,
+            baseline_ns=[duration_ns(item) for item in spec.baselines],
+            tolerance=spec.tolerance,
+            costs=spec.costs,
         )
         seen = set()
         tags = []
         for tag in outbound_tags:
             if tag in seen:
                 continue
-            if any(tag.startswith(prefix) for prefix in selectors):
+            if any(tag.startswith(prefix) for prefix in pool.selectors):
                 seen.add(tag)
                 tags.append(tag)
         for tag in observations:
-            if tag not in seen and any(tag.startswith(prefix) for prefix in selectors):
+            if tag not in seen and any(tag.startswith(prefix) for prefix in pool.selectors):
                 seen.add(tag)
                 tags.append(tag)
 
@@ -325,7 +879,7 @@ def build(config, metrics):
         rejected = []
         for tag in tags:
             obs = observations.get(tag)
-            cost = cost_for(tag, costs)
+            cost = cost_for(tag, pool.costs)
             reason = qualify(obs, pool.max_rtt_ms, pool.tolerance)
             score = node_score(obs, cost) if obs else 0
             row = Row(tag, reason or "RANK", obs, cost, score)
@@ -347,24 +901,7 @@ def build(config, metrics):
         pool.selected = [row.tag for row in chosen]
         pools.append(pool)
     annotate_tcp(pools, endpoints)
-    return pools, probe, len(observations)
-
-
-def outbound_endpoint(outbound):
-    settings = outbound.get("settings") or {}
-    address = settings.get("address")
-    port = settings.get("port")
-    if address and port:
-        return str(address), int(port)
-    for key in ("vnext", "servers", "peers"):
-        entries = settings.get(key) or []
-        if not entries or not isinstance(entries[0], dict):
-            continue
-        address = entries[0].get("address")
-        port = entries[0].get("port")
-        if address and port:
-            return str(address), int(port)
-    return None
+    return pools, len(observations)
 
 
 def has_successful_probe(obs):
@@ -789,8 +1326,9 @@ def put_segments(stdscr, y, segments, width):
 def oneshot(interval):
     host = os.uname().nodename
     started = time.time()
-    config, metrics = fetch()
-    pools, probe, obs_count = build(config, metrics)
+    specs, tags, endpoints, probe = fetch_config()
+    observatory = fetch_metrics()
+    pools, obs_count = build(specs, tags, endpoints, observatory)
     width = 120
     try:
         width = max(80, os.get_terminal_size().columns)
@@ -849,33 +1387,68 @@ def ui(stdscr, interval):
         "error": "",
         "interval": interval,
         "stop": False,
+        "force_config": True,
     }
     lock = threading.Lock()
     wake = threading.Event()
 
     def worker():
+        projection = None
+        config_at = 0.0
         while True:
             with lock:
                 if state["stop"]:
                     return
                 current = state["interval"]
+                force_config = state["force_config"]
+                state["force_config"] = False
             started = time.time()
+            config_error = ""
+            need_config = (
+                projection is None
+                or force_config
+                or (time.monotonic() - config_at) >= CONFIG_TTL
+            )
+            if need_config:
+                try:
+                    projection = fetch_config()
+                    config_at = time.monotonic()
+                except Exception as exc:
+                    config_at = time.monotonic()
+                    config_error = f"config: {exc}"
+                    if projection is None:
+                        with lock:
+                            if state["stop"]:
+                                return
+                            state["error"] = config_error
+                        elapsed = time.time() - started
+                        if wake.wait(max(0.2, current - elapsed)):
+                            wake.clear()
+                        continue
             try:
-                config, metrics = fetch()
-                pools, probe, obs_count = build(config, metrics)
-                with lock:
-                    if state["stop"]:
-                        return
-                    state["pools"] = pools
-                    state["probe"] = probe
-                    state["obs_count"] = obs_count
-                    state["fetched_at"] = time.time()
-                    state["error"] = ""
+                observatory = fetch_metrics()
+                specs, tags, endpoints, probe = projection
+                pools, obs_count = build(specs, tags, endpoints, observatory)
             except Exception as exc:
                 with lock:
                     if state["stop"]:
                         return
-                    state["error"] = str(exc)
+                    message = f"metrics: {exc}"
+                    if config_error:
+                        message = f"{config_error}; {message}"
+                    state["error"] = message
+                elapsed = time.time() - started
+                if wake.wait(max(0.2, current - elapsed)):
+                    wake.clear()
+                continue
+            with lock:
+                if state["stop"]:
+                    return
+                state["pools"] = pools
+                state["probe"] = probe
+                state["obs_count"] = obs_count
+                state["fetched_at"] = time.time()
+                state["error"] = config_error
             elapsed = time.time() - started
             if wake.wait(max(0.2, current - elapsed)):
                 wake.clear()
@@ -924,6 +1497,8 @@ def ui(stdscr, interval):
                 if prev:
                     offset = prev[-1]
             elif key in (ord("r"), ord("R")):
+                with lock:
+                    state["force_config"] = True
                 wake.set()
             elif key in (ord("+"), ord("=")):
                 with lock:
@@ -946,7 +1521,7 @@ def main():
     if "--help" in sys.argv or "-h" in sys.argv:
         print("usage: balancer.sh [--once]")
         print("live full-screen dashboard of Xray leastLoad pools")
-        print("keys: q quit, j/k scroll, [] next/prev pool, r refresh, +/- interval")
+        print("keys: q quit, j/k scroll, [] next/prev pool, r reload config, +/- interval")
         return
     interval = DEFAULT_INTERVAL
     if "--once" in sys.argv or not sys.stdout.isatty():
