@@ -34,7 +34,7 @@ TCP_TIMEOUT = float(os.environ.get("BALANCER_TCP_TIMEOUT", "4"))
 TCP_CACHE_TTL = 30.0
 TCP_CACHE = {}
 CONFIG_TTL = float(os.environ.get("BALANCER_CONFIG_TTL", "300"))
-CONFIG_TIMEOUT = float(os.environ.get("BALANCER_CONFIG_TIMEOUT", "30"))
+CONFIG_TIMEOUT = float(os.environ.get("BALANCER_CONFIG_TIMEOUT", "0"))
 METRICS_TIMEOUT = 5.0
 
 _DUR = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(ns|us|µs|μs|ms|s|m|h)\s*$")
@@ -80,6 +80,10 @@ def run(cmd, timeout=8):
     return out, err, proc.returncode
 
 
+_JSON_TOKEN = re.compile(rb'"(?:[^"\\]|\\.)*"|[\{\}\[\]]')
+_STRING_BODY = re.compile(rb'(?:[^"\\]|\\.)*"')
+
+
 class JsonReader:
     """Pull parser. Skipped values are scanned and discarded, not stored."""
 
@@ -93,10 +97,10 @@ class JsonReader:
         raise ValueError(f"{self.label}: invalid json")
 
     def _fill(self):
-        chunk = self.fp.read(65536)
+        chunk = self.fp.read(1 << 20)
         if not chunk:
             return False
-        if self.pos > 65536:
+        if self.pos:
             del self.buf[: self.pos]
             self.pos = 0
         self.buf.extend(chunk)
@@ -111,11 +115,14 @@ class JsonReader:
 
     def skip_ws(self):
         while True:
-            if self.pos >= len(self.buf) and not self._fill():
+            buf = self.buf
+            pos = self.pos
+            end = len(buf)
+            while pos < end and buf[pos] in (32, 9, 13, 10):
+                pos += 1
+            self.pos = pos
+            if pos < end or not self._fill():
                 return
-            if self.buf[self.pos] not in b" \t\r\n":
-                return
-            self.pos += 1
 
     def peek(self):
         self.skip_ws()
@@ -136,14 +143,52 @@ class JsonReader:
     def skip_string(self):
         self.expect(ord('"'))
         while True:
-            byte = self.next_byte()
-            if byte == ord('"'):
+            match = _STRING_BODY.match(self.buf, self.pos)
+            if match:
+                self.pos = match.end()
                 return
-            if byte == ord("\\"):
-                escaped = self.next_byte()
-                if escaped == ord("u"):
-                    for _ in range(4):
-                        self.next_byte()
+            if self.pos:
+                del self.buf[: self.pos]
+                self.pos = 0
+            if not self._fill():
+                self.fail()
+
+    def skip_container(self):
+        opener = self.peek()
+        if opener == ord("{"):
+            stack = [ord("}")]
+        elif opener == ord("["):
+            stack = [ord("]")]
+        else:
+            self.fail()
+        self.pos += 1
+        while stack:
+            match = _JSON_TOKEN.search(self.buf, self.pos)
+            if match is None:
+                quote = self.buf.find(b'"', self.pos)
+                if quote >= 0:
+                    if quote:
+                        del self.buf[:quote]
+                    self.pos = 0
+                else:
+                    self.buf.clear()
+                    self.pos = 0
+                if not self._fill():
+                    self.fail()
+                continue
+            self.pos = match.end()
+            token = match.group()
+            if token[:1] == b'"':
+                continue
+            char = token[0]
+            if char == ord("{"):
+                stack.append(ord("}"))
+            elif char == ord("["):
+                stack.append(ord("]"))
+            elif char != stack[-1]:
+                self.fail()
+            else:
+                stack.pop()
 
     def read_string(self):
         self.expect(ord('"'))
@@ -186,14 +231,15 @@ class JsonReader:
 
     def read_number(self):
         self.peek()
-        start = self.pos
+        token = bytearray()
         while True:
             if self.pos >= len(self.buf) and not self._fill():
                 break
-            if self.buf[self.pos] not in b"0123456789+-eE.":
+            char = self.buf[self.pos]
+            if char not in b"0123456789+-eE.":
                 break
+            token.append(char)
             self.pos += 1
-        token = self.buf[start : self.pos]
         if not token:
             self.fail()
         try:
@@ -210,10 +256,8 @@ class JsonReader:
         kind = self.peek()
         if kind == ord('"'):
             self.skip_string()
-        elif kind == ord("{"):
-            self._walk_object(None)
-        elif kind == ord("["):
-            self._walk_array(None)
+        elif kind in (ord("{"), ord("[")):
+            self.skip_container()
         elif kind == ord("t"):
             self.consume(b"true")
         elif kind == ord("f"):
@@ -640,22 +684,27 @@ def fetch_config():
     err_thread = threading.Thread(target=_drain_stderr, args=(proc, err_box), daemon=True)
     err_thread.start()
     killed = threading.Event()
+    timer = None
+    if CONFIG_TIMEOUT > 0:
 
-    def kill():
-        killed.set()
-        proc.kill()
+        def kill():
+            killed.set()
+            proc.kill()
 
-    timer = threading.Timer(CONFIG_TIMEOUT, kill)
-    timer.start()
+        timer = threading.Timer(CONFIG_TIMEOUT, kill)
+        timer.start()
     try:
         try:
             projection = parse_config_stream(proc.stdout)
+            while proc.stdout.read(1 << 20):
+                pass
         except Exception as exc:
             if killed.is_set():
                 raise TimeoutError("config --dump-config-raw timed out") from exc
             raise
     finally:
-        timer.cancel()
+        if timer is not None:
+            timer.cancel()
         try:
             proc.stdout.close()
         except Exception:
